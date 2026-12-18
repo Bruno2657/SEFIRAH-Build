@@ -1,0 +1,162 @@
+name: Build OpenJarvis for SEFIRAH
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout official OpenJarvis
+        uses: actions/checkout@v6
+        with:
+          repository: open-jarvis/OpenJarvis
+          ref: 89d48f9fbe39d9913c69185a861d2e2207395f95
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Setup UV
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Prepare build
+        shell: pwsh
+        run: |
+          python --version
+          rustc --version
+          cargo --version
+          uv --version
+          node --version
+          git rev-parse HEAD
+          New-Item -ItemType Directory -Force wheels
+
+      - name: Build native Rust extension
+        shell: pwsh
+        run: |
+          $Python = python -c "import sys; print(sys.executable)"
+
+          uv run --no-project --python "$Python" `
+            --with "maturin>=1.12.6,<2" `
+            maturin build `
+            --release `
+            --locked `
+            --manifest-path rust/crates/openjarvis-python/Cargo.toml `
+            --interpreter "$Python" `
+            --out wheels
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Native build failed"
+          }
+
+      - name: Build original frontend
+        shell: pwsh
+        working-directory: frontend
+        run: |
+          npm install --global npm@11.19.0
+          if ($LASTEXITCODE -ne 0) {
+            throw "NPM setup failed"
+          }
+
+          npm ci
+          if ($LASTEXITCODE -ne 0) {
+            throw "NPM install failed"
+          }
+
+          npm run build
+          if ($LASTEXITCODE -ne 0) {
+            throw "Frontend build failed"
+          }
+
+      - name: Build Python package
+        shell: pwsh
+        run: |
+          uv build --wheel --out-dir wheels
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python wheel failed"
+          }
+
+          uv export --locked --extra desktop `
+            --no-dev --no-emit-project --no-hashes `
+            --output-file wheels/requirements.txt
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Dependency export failed"
+          }
+
+      - name: Validate wheels
+        shell: pwsh
+        run: |
+          uv venv --python 3.12 verify-env
+          if ($LASTEXITCODE -ne 0) {
+            throw "Environment creation failed"
+          }
+
+          $Python = "$PWD\verify-env\Scripts\python.exe"
+          $Wheels = @(Get-ChildItem wheels -Filter "*.whl" |
+            ForEach-Object { $_.FullName })
+
+          if ($Wheels.Count -ne 2) {
+            throw "Expected two wheels"
+          }
+
+          uv pip install --python "$Python" `
+            --only-binary ":all:" `
+            -r wheels/requirements.txt @Wheels
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installation failed"
+          }
+
+          & $Python -I -c "import openjarvis, openjarvis_rust, fastapi, uvicorn; from openjarvis._rust_bridge import RUST_AVAILABLE; from pathlib import Path; assert RUST_AVAILABLE; assert (Path(openjarvis.__file__).parent / 'server/static/index.html').is_file(); print('NATIVE EXTENSION: OK'); print('ORIGINAL FRONTEND: OK')"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Import validation failed"
+          }
+
+          & "$PWD\verify-env\Scripts\jarvis.exe" --help
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CLI validation failed"
+          }
+
+      - name: Generate checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem wheels -File |
+            Get-FileHash -Algorithm SHA256 |
+            ForEach-Object {
+              "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))"
+            } | Set-Content wheels/SHA256SUMS.txt
+
+      - name: Upload compiled packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: SEFIRAH-OpenJarvis-Windows-x64
+          path: wheels/
+          if-no-files-found: error
+          retention-days: 7
